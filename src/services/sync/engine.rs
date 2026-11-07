@@ -303,16 +303,24 @@ fn sync_with(peer: &PeerRecord, jobs: &Sender<Job>) {
 
     // ① the peer is alive and is who we paired with
     //
-    // Two seconds, not five: a LAN peer that answers answers in
-    // milliseconds, and the manual round dials every address in the book —
-    // the dead ones are why the timeout is short, because a dead address
-    // holds the one-worker-at-a-time line for the whole handshake while the
-    // device the user is waiting for queues behind it.
-    let (status, info_body) =
-        match transport::http_get(&peer.ip, peer.port, "/sync/info", Duration::from_secs(2)) {
-            Ok(v) => v,
-            Err(e) => return fail(format!("{}: {e}", peer.name)),
-        };
+    // Two seconds to connect, three to hear back, not the transport's slow
+    // defaults: a LAN peer that answers answers in milliseconds, and the
+    // round dials every address in the book — the dead ones are why the
+    // probe is short, because a dead address holds the one-worker-at-a-time
+    // line for the whole handshake while the device the user is waiting for
+    // queues behind it. A *frozen* process is the silent case the read
+    // timeout exists for: its kernel still completes the TCP handshake, so
+    // only a short read tells it apart from a peer that is merely slow.
+    let (status, info_body) = match transport::http_get_io(
+        &peer.ip,
+        peer.port,
+        "/sync/info",
+        Duration::from_secs(2),
+        Duration::from_secs(3),
+    ) {
+        Ok(v) => v,
+        Err(e) => return fail(format!("{}: {e}", peer.name)),
+    };
     if status != 200 {
         return fail(format!("{}: info answered {status}", peer.name));
     }

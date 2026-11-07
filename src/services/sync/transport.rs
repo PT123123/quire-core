@@ -17,7 +17,7 @@ use super::{DISCOVERY_MULTICAST_GROUP, DISCOVERY_PORT, SYNC_PORT};
 /// again anyway.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(3);
 
-fn connect(host: &str, port: u16, timeout: Duration) -> Result<TcpStream, String> {
+fn connect(host: &str, port: u16, timeout: Duration, io: Duration) -> Result<TcpStream, String> {
     let addr = (host, port);
     let stream = TcpStream::connect_timeout(
         &std::net::ToSocketAddrs::to_socket_addrs(&addr)
@@ -27,19 +27,30 @@ fn connect(host: &str, port: u16, timeout: Duration) -> Result<TcpStream, String
         timeout,
     )
     .map_err(|e| format!("connect {host}:{port}: {e}"))?;
-    stream
-        .set_read_timeout(Some(Duration::from_secs(30)))
-        .ok();
-    stream
-        .set_write_timeout(Some(Duration::from_secs(30)))
-        .ok();
+    stream.set_read_timeout(Some(io)).ok();
+    stream.set_write_timeout(Some(io)).ok();
     Ok(stream)
 }
 
 /// One GET. The sync server always answers with a Content-Length body, so
 /// the response is read to that length rather than to EOF.
+///
+/// `io` bounds each socket read once connected — a probe that must fail fast
+/// on a peer that accepts the handshake but never speaks (a frozen process's
+/// kernel still answers TCP) passes a short one; bulk transfers keep the
+/// long default, because a peer that is actively merging simply reads slowly.
 pub fn http_get(host: &str, port: u16, path: &str, timeout: Duration) -> Result<(u16, Vec<u8>), String> {
-    let mut stream = connect(host, port, timeout)?;
+    http_get_io(host, port, path, timeout, Duration::from_secs(30))
+}
+
+pub fn http_get_io(
+    host: &str,
+    port: u16,
+    path: &str,
+    timeout: Duration,
+    io: Duration,
+) -> Result<(u16, Vec<u8>), String> {
+    let mut stream = connect(host, port, timeout, io)?;
     let req = format!("GET {path} HTTP/1.0\r\nHost: {host}\r\nConnection: close\r\n\r\n");
     stream
         .write_all(req.as_bytes())
@@ -55,7 +66,18 @@ pub fn http_post(
     body: &str,
     timeout: Duration,
 ) -> Result<(u16, String), String> {
-    let mut stream = connect(host, port, timeout)?;
+    http_post_io(host, port, path, body, timeout, Duration::from_secs(30))
+}
+
+pub fn http_post_io(
+    host: &str,
+    port: u16,
+    path: &str,
+    body: &str,
+    timeout: Duration,
+    io: Duration,
+) -> Result<(u16, String), String> {
+    let mut stream = connect(host, port, timeout, io)?;
     let req = format!(
         "POST {path} HTTP/1.0\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
@@ -262,5 +284,35 @@ mod tests {
         let (status, body) = http_get("127.0.0.1", port, "/", Duration::from_secs(5)).unwrap();
         assert_eq!(status, 200);
         assert_eq!(body, b"hello");
+    }
+
+    /// A peer that completes the TCP handshake and then says nothing — the
+    /// exact signature of a frozen process, whose kernel accepts the
+    /// connection while its userspace never runs — is told apart from a peer
+    /// that is merely slow by the read timeout, and the read timeout is
+    /// actually honored: the request fails inside the window instead of
+    /// hanging on the transport's slow default.
+    #[test]
+    fn a_silent_peer_fails_inside_the_io_window() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // Accept and hold — never write a byte.
+        std::thread::spawn(move || {
+            let socket = listener.accept().unwrap();
+            std::thread::sleep(Duration::from_secs(10));
+            drop(socket);
+        });
+
+        let started = std::time::Instant::now();
+        let result = http_get_io("127.0.0.1", port, "/", Duration::from_secs(5), Duration::from_millis(800));
+        assert!(
+            result.is_err(),
+            "a peer that never speaks must fail, not hang: {result:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the read timeout bounds the wait, not the 30s default: {:?}",
+            started.elapsed()
+        );
     }
 }

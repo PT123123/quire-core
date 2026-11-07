@@ -206,6 +206,18 @@ impl Engine {
     /// the channel ends the pump will drain. Returns the command channel the
     /// pump uses to ask the worker for a sync cycle.
     pub fn start(self_info: DeviceInfo, jobs: Sender<Job>) -> Sender<Cmd> {
+        // windows: keep the firewall from asking about every build. The
+        // check is quiet and quick in the common case (the rules already
+        // exist); only the very first run ever shows a UAC dialog. It runs
+        // beside the bind below, so the old per-executable prompt may still
+        // appear this once — from the next build on, the port rules cover
+        // every exe path this app will ever live at.
+        #[cfg(windows)]
+        std::thread::Builder::new()
+            .name("sync-firewall".into())
+            .spawn(super::firewall::ensure_rules)
+            .ok();
+
         // inbound HTTP
         let server = super::server::SyncServer {
             self_info: self_info.clone(),

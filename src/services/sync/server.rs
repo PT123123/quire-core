@@ -9,6 +9,9 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::mpsc::Sender;
 
 const MAX_REQUEST_BODY_BYTES: usize = 8 * 1024 * 1024;
+const MAX_REQUEST_LINE_BYTES: usize = 4 * 1024;
+const MAX_HEADER_LINE_BYTES: usize = 4 * 1024;
+const MAX_HEADER_BYTES: usize = 16 * 1024;
 const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 const MAX_ACTIVE_CONNECTIONS: usize = 8;
 
@@ -52,25 +55,54 @@ impl SyncServer {
         stream.set_read_timeout(Some(REQUEST_TIMEOUT))?;
         stream.set_write_timeout(Some(REQUEST_TIMEOUT))?;
         let mut reader = BufReader::new(&stream);
-        let mut request_line = String::new();
-        reader.read_line(&mut request_line)?;
+        let request_line = match read_bounded_line(&mut reader, MAX_REQUEST_LINE_BYTES) {
+            Ok(Some(line)) => line,
+            Ok(None) => return Ok(()),
+            Err(_) => return respond_text(&stream, 431, "request line too large or incomplete"),
+        };
         let mut parts = request_line.split_whitespace();
         let method = parts.next().unwrap_or("").to_string();
         let path = parts.next().unwrap_or("").to_string();
         let mut content_length = 0usize;
+        let mut saw_content_length = false;
+        let mut saw_transfer_encoding = false;
+        let mut header_bytes = 0usize;
         loop {
-            let mut line = String::new();
-            reader.read_line(&mut line)?;
+            let line = match read_bounded_line(&mut reader, MAX_HEADER_LINE_BYTES) {
+                Ok(Some(line)) => line,
+                Ok(None) => return respond_text(&stream, 400, "incomplete request headers"),
+                Err(_) => return respond_text(&stream, 431, "request headers too large or incomplete"),
+            };
+            header_bytes = header_bytes.saturating_add(line.len());
+            if header_bytes > MAX_HEADER_BYTES {
+                return respond_text(&stream, 431, "request headers too large");
+            }
             let line = line.trim_end();
             if line.is_empty() {
                 break;
             }
-            if let Some(v) = line
-                .strip_prefix("Content-Length:")
-                .or_else(|| line.strip_prefix("content-length:"))
-            {
-                content_length = v.trim().parse().unwrap_or(0);
+            if line.starts_with(' ') || line.starts_with('\t') {
+                return respond_text(&stream, 400, "folded request headers are not supported");
             }
+            let Some((name, value)) = line.split_once(':') else {
+                return respond_text(&stream, 400, "malformed request header");
+            };
+            if name.eq_ignore_ascii_case("content-length") {
+                let parsed = match value.trim().parse::<usize>() {
+                    Ok(n) => n,
+                    Err(_) => return respond_text(&stream, 400, "invalid content length"),
+                };
+                if saw_content_length && parsed != content_length {
+                    return respond_text(&stream, 400, "conflicting content lengths");
+                }
+                content_length = parsed;
+                saw_content_length = true;
+            } else if name.eq_ignore_ascii_case("transfer-encoding") {
+                saw_transfer_encoding = true;
+            }
+        }
+        if saw_transfer_encoding {
+            return respond_text(&stream, 400, "transfer encoding is not supported");
         }
         if content_length > MAX_REQUEST_BODY_BYTES {
             return respond_text(&stream, 413, "request body too large");
@@ -184,6 +216,43 @@ fn ask<T>(tx: &Sender<Job>, make: impl FnOnce(mpsc::Sender<T>) -> Job) -> Option
 
 use std::sync::mpsc;
 
+/// Read one UTF-8 line without allowing an unterminated peer to grow a String
+/// without bound. The limit includes the terminating newline.
+fn read_bounded_line<R: BufRead>(reader: &mut R, limit: usize) -> std::io::Result<Option<String>> {
+    let mut bytes = Vec::with_capacity(limit.min(256));
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            if bytes.is_empty() {
+                return Ok(None);
+            }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "unterminated HTTP line",
+            ));
+        }
+        let end = available
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map(|index| index + 1)
+            .unwrap_or(available.len());
+        if bytes.len().saturating_add(end) > limit {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "HTTP line exceeds configured limit",
+            ));
+        }
+        bytes.extend_from_slice(&available[..end]);
+        let finished = available[end - 1] == b'\n';
+        reader.consume(end);
+        if finished {
+            return String::from_utf8(bytes)
+                .map(Some)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e));
+        }
+    }
+}
+
 fn respond_text(stream: &TcpStream, status: u16, body: &str) -> std::io::Result<()> {
     respond_bytes(stream, status, body.as_bytes())
 }
@@ -194,6 +263,7 @@ fn respond_bytes(stream: &TcpStream, status: u16, body: &[u8]) -> std::io::Resul
         400 => "Bad Request",
         404 => "Not Found",
         413 => "Payload Too Large",
+        431 => "Request Header Fields Too Large",
         503 => "Service Unavailable",
         _ => "Error",
     };

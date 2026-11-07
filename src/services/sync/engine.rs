@@ -302,8 +302,14 @@ fn sync_with(peer: &PeerRecord, jobs: &Sender<Job>) {
     };
 
     // ① the peer is alive and is who we paired with
+    //
+    // Two seconds, not five: a LAN peer that answers answers in
+    // milliseconds, and the manual round dials every address in the book —
+    // the dead ones are why the timeout is short, because a dead address
+    // holds the one-worker-at-a-time line for the whole handshake while the
+    // device the user is waiting for queues behind it.
     let (status, info_body) =
-        match transport::http_get(&peer.ip, peer.port, "/sync/info", Duration::from_secs(5)) {
+        match transport::http_get(&peer.ip, peer.port, "/sync/info", Duration::from_secs(2)) {
             Ok(v) => v,
             Err(e) => return fail(format!("{}: {e}", peer.name)),
         };
@@ -451,6 +457,32 @@ fn hello_due(last: &mut HashMap<String, Instant>, id: &str, now: Instant) -> boo
     }
 }
 
+/// The manual round's target list: one row per address, freshest first.
+///
+/// A peer book holds *generations* — every reinstall of a desktop minted a
+/// new id, and they all carry the same address. Dialing each of them
+/// separately is dialing the same machine N times, and every dead address
+/// holds the one-worker-at-a-time line for a whole handshake while the device
+/// the user is waiting for queues behind them. So the book is sorted
+/// freshest-first and collapsed to one row per `(ip, port)` — the freshest of
+/// that address — which puts the device that is alive in the first seconds of
+/// the round and the addresses that will time out at the back of the line.
+///
+/// The auto timer never walks through here: its announcing window already
+/// keeps the stale rows out, and a rule that only the manual round needs has
+/// no business shaping the background cadence.
+pub fn one_address_one_row(mut peers: Vec<PeerRecord>) -> Vec<PeerRecord> {
+    peers.sort_by(|a, b| b.last_seen.cmp(&a.last_seen));
+    let mut seen: std::collections::HashSet<(String, u16)> = std::collections::HashSet::new();
+    let mut out = Vec::with_capacity(peers.len());
+    for peer in peers {
+        if seen.insert((peer.ip.clone(), peer.port)) {
+            out.push(peer);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -467,5 +499,37 @@ mod tests {
         // A different peer is not made to wait for another's window.
         assert!(hello_due(&mut last, "dev-b", now));
         assert!(hello_due(&mut last, "dev-a", now + HELLO_THROTTLE));
+    }
+
+    /// The manual round's list is one row per address, freshest first — the
+    /// book in this test is the shape a real one grows into: two generations
+    /// of a desktop on one address, an older phone on another, and the one
+    /// device that is actually alive. Each address survives exactly once, as
+    /// its newest row, and the alive device leads the round.
+    #[test]
+    fn a_manual_round_dials_one_row_per_address_freshest_first() {
+        let row = |id: &str, ip: &str, seen: u64| PeerRecord {
+            id: id.into(),
+            name: "X".into(),
+            kind: String::new(),
+            ip: ip.into(),
+            port: 5878,
+            paired: true,
+            last_seen: seen,
+            last_sync: String::new(),
+        };
+        let book = vec![
+            row("desktop-old", "***REMOVED***", 100),
+            row("tablet", "***REMOVED***", 10_000),
+            row("desktop-new", "***REMOVED***", 200),
+            row("phone-old", "192.168.5.185", 50),
+        ];
+        let targets = one_address_one_row(book);
+        let ids: Vec<&str> = targets.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["tablet", "desktop-new", "phone-old"],
+            "one row per address, the freshest of each, alive first: {ids:?}"
+        );
     }
 }

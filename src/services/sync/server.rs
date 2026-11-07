@@ -191,6 +191,22 @@ impl SyncServer {
                 };
                 respond_text(&stream, status, &text)
             }
+            ("POST", "/sync/pair") => {
+                let (status, text) = match DeviceInfo::from_json(&body) {
+                    Ok(device) => {
+                        let ip = stream
+                            .peer_addr()
+                            .map(|a| a.ip().to_string())
+                            .unwrap_or_default();
+                        match ask(&self.tx, |reply| Job::InboundPair { device, ip, reply }) {
+                            Some(true) => (200, "ok".into()),
+                            _ => (503, "pairing refused".into()),
+                        }
+                    }
+                    Err(e) => (400, e),
+                };
+                respond_text(&stream, status, &text)
+            }
             ("GET", "/") | ("GET", "/sync") => respond_text(
                 &stream,
                 200,
@@ -357,5 +373,75 @@ mod tests {
             transport::http_post("127.0.0.1", port, "/sync/hello", "{not a card", Duration::from_secs(5))
                 .expect("the refusal still answers");
         assert_eq!(status, 400);
+    }
+
+    /// The legacy pairing handshake still answers 200 and hands the sender to
+    /// the job channel. This route has no UI behind it any more (ADR-0029
+    /// admits a heard device outright), but it is the wire the loopback test
+    /// and any older build speak — a route that quietly disappears from the
+    /// match reads as a 404 on the far side, which is exactly how it was
+    /// caught: this test exists because an edit once dropped the arm between
+    /// the hello route and the index page.
+    #[test]
+    fn a_pair_request_answers_and_records_the_sender() {
+        let listener = SyncServer::bind(0).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let me = DeviceInfo {
+            id: "server-device".into(),
+            name: "Server".into(),
+            kind: "test".into(),
+            port: 5878,
+        };
+        let (job_tx, job_rx) = channel();
+        let server = SyncServer {
+            self_info: me,
+            tx: job_tx,
+        };
+        std::thread::spawn(move || server.serve(listener));
+
+        let visitor = DeviceInfo {
+            id: "visitor-device".into(),
+            name: "Visitor".into(),
+            kind: "test".into(),
+            port: 5878,
+        };
+        // The request runs on its own thread: `/sync/pair` answers through
+        // `ask`, which blocks the connection until the job's receiver replies —
+        // the same shape the loopback test pumps for. Requesting inline would
+        // deadlock the test against its own server.
+        let poster = std::thread::spawn(move || {
+            transport::http_post(
+                "127.0.0.1",
+                port,
+                "/sync/pair",
+                &visitor.to_json(),
+                Duration::from_secs(5),
+            )
+        });
+        let answer = job_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the pair job arrives");
+
+        match answer {
+            Job::InboundPair { device, ip, reply } => {
+                assert_eq!(
+                    device,
+                    DeviceInfo {
+                        id: "visitor-device".into(),
+                        name: "Visitor".into(),
+                        kind: "test".into(),
+                        port: 5878,
+                    }
+                );
+                assert_eq!(ip, "127.0.0.1");
+                let _ = reply.send(true);
+            }
+            _ => panic!("a pair request hands the sender to InboundPair"),
+        }
+        let (status, body) = poster
+            .join()
+            .expect("the request thread ends")
+            .expect("the pair request answers");
+        assert_eq!(status, 200, "{body}");
     }
 }

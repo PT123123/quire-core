@@ -132,6 +132,18 @@ fn read_response(stream: TcpStream) -> Result<(u16, Vec<u8>), String> {
     Ok((status, body))
 }
 
+/// This host's LAN address, as the kernel routes it — a UDP socket `connect`ed
+/// to a public endpoint without a single byte sent: the kernel resolves the
+/// route and hands back the local end, which is the address a peer on the LAN
+/// reaches and the interface a broadcast should leave by. `None` when there is
+/// no route out (an internet-free LAN among the cases) and the caller binds
+/// the wildcard instead.
+fn lan_bind_addr() -> Option<String> {
+    let sock = UdpSocket::bind(("0.0.0.0", 0)).ok()?;
+    sock.connect("8.8.8.8:80").ok()?;
+    Some(sock.local_addr().ok()?.ip().to_string())
+}
+
 /// Broadcast this device's info every `interval` until the process ends.
 /// A datagram that fails (no Wi-Fi, airplane mode) just skips a beat — the
 /// loop is deliberately dumb so it can run forever.
@@ -141,11 +153,25 @@ fn read_response(stream: TcpStream) -> Result<(u16, Vec<u8>), String> {
 /// broadcast but pass a subscribed group. A send that fails on one road still
 /// goes out on the other, and the loop does not care which — the listener
 /// joins the group itself, so no road needs coordinating with anything.
+///
+/// The socket binds the LAN address ([`lan_bind_addr`]) rather than the
+/// wildcard when it can. A wildcard-bound limited broadcast leaves by
+/// Windows' idea of the sending interface, which on a machine with virtual
+/// adapters need not be the LAN — the beat then never reaches a peer that is
+/// sitting right there (this was a real failure: bound to nothing, a desktop
+/// on ***REMOVED*** announced into a WSL vEthernet while the tablet on the
+/// same Wi-Fi heard nothing). Bound to the LAN address, the beat leaves the
+/// interface the peers actually share.
 pub fn spawn_announcer(info: DeviceInfo, interval: Duration) {
     std::thread::Builder::new()
         .name("sync-announce".into())
         .spawn(move || {
-            let socket = match UdpSocket::bind(("0.0.0.0", 0)) {
+            let bind = lan_bind_addr();
+            let socket = match bind.as_deref() {
+                Some(ip) => UdpSocket::bind((ip, 0)),
+                None => UdpSocket::bind(("0.0.0.0", 0)),
+            };
+            let socket = match socket {
                 Ok(s) => s,
                 Err(e) => {
                     eprintln!("quire: sync discovery announce unavailable ({e})");

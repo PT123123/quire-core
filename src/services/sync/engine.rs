@@ -129,6 +129,14 @@ pub enum Job {
         device: DeviceInfo,
         ip: String,
     },
+    /// A push-only round's answer: the peer merged this side's snapshot and
+    /// the answered state is what both sides now agree on. The shell writes
+    /// it and stores it as this peer's shadow.
+    ApplyMerged {
+        peer: PeerRecord,
+        snapshot: SyncSnapshot,
+        reply: Sender<Result<SyncSnapshot, String>>,
+    },
     /// A pairing just completed (this side asked, or answered a request):
     /// the peer becomes trusted and is written to the peers table.
     Paired {
@@ -149,6 +157,10 @@ pub enum Job {
 pub enum Cmd {
     /// Run a full pull-merge-push against one peer.
     SyncWith(PeerRecord),
+    /// Push this side's snapshot only: the peer merges, applies, and answers
+    /// the agreed state, which this side adopts — one request instead of the
+    /// full round's pull-and-push.
+    PushWith(PeerRecord),
     /// Ask a discovered device to pair (a POST to its /sync/pair).
     PairWith(PeerRecord),
 }
@@ -240,6 +252,7 @@ impl Engine {
                 while let Ok(cmd) = cmd_rx.recv() {
                     match cmd {
                         Cmd::SyncWith(peer) => sync_with(&peer, &jobs_worker),
+                        Cmd::PushWith(peer) => push_with(&peer, &jobs_worker),
                         Cmd::PairWith(peer) => pair_with(&me, &peer, &jobs_worker),
                     }
                 }
@@ -292,6 +305,119 @@ fn pair_with(me: &DeviceInfo, peer: &PeerRecord, jobs: &Sender<Job>) {
 /// One pull-merge-push cycle against a peer, run on the worker thread. The
 /// workspace steps happen on the peer's own UI thread through `Job`s; this
 /// thread only moves bytes.
+
+/// One push-only cycle against a peer, run on the worker thread.
+///
+/// The full round is pull-merge-push: the peer exports its whole workspace,
+/// this side merges, and the merged state travels back. Real-time pushes fire
+/// on every settled keystroke, and exporting a big library twice per round on
+/// a phone's CPU is the difference between "arrived" and "arrived eventually"
+/// — so the write-triggered round pushes only: this side's snapshot goes out,
+/// the peer merges it against its own shadow for us, applies the agreement,
+/// and **answers the agreed state**, which this side adopts too. One request,
+/// one merge on each end, both libraries converged — the pull half of the
+/// round was pure overhead for a change this side already knows.
+///
+/// The answer is parsed rather than trusted: it keys this side's shadow, so a
+/// body that does not parse fails the round instead of silently shifting the
+/// merge base. The probe is the same short-window one `sync_with` uses.
+fn push_with(peer: &PeerRecord, jobs: &Sender<Job>) {
+    let fail = |msg: String| {
+        let _ = jobs.send(Job::SyncDone {
+            peer_id: peer.id.clone(),
+            ok: false,
+            message: msg,
+        });
+    };
+
+    // ① the peer is alive and is who we paired with
+    let (status, info_body) = match transport::http_get_io(
+        &peer.ip,
+        peer.port,
+        "/sync/info",
+        Duration::from_secs(2),
+        Duration::from_secs(3),
+    ) {
+        Ok(v) => v,
+        Err(e) => return fail(format!("{}: {e}", peer.name)),
+    };
+    if status != 200 {
+        return fail(format!("{}: info answered {status}", peer.name));
+    }
+    let info = match DeviceInfo::from_json(&String::from_utf8_lossy(&info_body)) {
+        Ok(v) => v,
+        Err(e) => return fail(e),
+    };
+    if info.id != peer.id {
+        return fail(format!(
+            "{}: answered as {} — the address moved to another device",
+            peer.name, info.name
+        ));
+    }
+
+    // ② the snapshot this side is pushing
+    let (tx, rx) = std::sync::mpsc::channel();
+    if jobs.send(Job::ExportSnapshot { reply: tx }).is_err() {
+        return fail("the app is shutting down".into());
+    }
+    let snapshot = match rx.recv() {
+        Ok(v) => v,
+        Err(_) => return fail("the app is shutting down".into()),
+    };
+
+    // ③ the push: the peer merges and applies, and answers the agreement
+    let (status, answer_body) = match transport::http_post(
+        &peer.ip,
+        peer.port,
+        "/sync/snapshot",
+        &snapshot.to_json(),
+        Duration::from_secs(120),
+    ) {
+        Ok(v) => v,
+        Err(e) => return fail(format!("{}: {e}", peer.name)),
+    };
+    if status != 200 {
+        return fail(format!(
+            "{name}: push answered {status}: {answer}",
+            name = peer.name,
+            answer = answer_body
+        ));
+    }
+    let answer = match SyncSnapshot::from_json(&answer_body) {
+        Ok(v) => v,
+        Err(e) => return fail(format!("{}: push answer unreadable: {e}", peer.name)),
+    };
+
+    // ④ adopt the agreement here as well, and key this side's shadow by it —
+    //    the write half runs on the shell, where the workspace lives.
+    let (tx, rx) = std::sync::mpsc::channel();
+    if jobs
+        .send(Job::ApplyMerged {
+            peer: peer.clone(),
+            snapshot: answer.clone(),
+            reply: tx,
+        })
+        .is_err()
+    {
+        return fail("the app is shutting down".into());
+    }
+    if rx.recv().is_err() {
+        return fail("the app is shutting down".into());
+    }
+
+    let _ = jobs.send(Job::SyncDone {
+        peer_id: peer.id.clone(),
+        ok: true,
+        message: format!(
+            "已推送 {name}：{pages} pages, {blocks} blocks, {notes} notes, {tasks} tasks",
+            name = peer.name,
+            pages = answer.pages.len(),
+            blocks = answer.blocks.len(),
+            notes = answer.notes.len(),
+            tasks = answer.tasks.len()
+        ),
+    });
+}
 fn sync_with(peer: &PeerRecord, jobs: &Sender<Job>) {
     let fail = |msg: String| {
         let _ = jobs.send(Job::SyncDone {

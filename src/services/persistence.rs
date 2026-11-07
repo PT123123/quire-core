@@ -180,14 +180,36 @@ impl PersistenceService {
 
     /// Queue several change batches (e.g. a burst replayed at shutdown).
     pub fn record_all(&self, batches: impl IntoIterator<Item = Vec<Change>>) {
+        self.record_all_inner(batches, false);
+    }
+
+    /// Queue without arming the write-kick. The sync shell's bookkeeping —
+    /// the peers table, the shadows, the log — writes a settings row every
+    /// time a peer announces itself, and nothing a note holds moved when it
+    /// did; a write-kick armed by bookkeeping would push the whole snapshot
+    /// every four seconds. The merge's own rows are quiet for the same
+    /// reason: a merge must not read as a fresh local edit, or the two sides
+    /// push each other's pushes back and forth forever.
+    pub fn record_quiet(&self, changes: Vec<Change>) {
+        self.record_all_inner([changes], true);
+    }
+
+    fn record_all_inner(&self, batches: impl IntoIterator<Item = Vec<Change>>, quiet: bool) {
         let now = self.clock.now_ms();
         let mut dirty = self.dirty();
         for batch in batches {
-            if dirty.since_ms.is_none() && !batch.is_empty() {
+            if !quiet && dirty.since_ms.is_none() && !batch.is_empty() {
                 dirty.since_ms = Some(now);
             }
             dirty.queue.extend(batch);
         }
+    }
+
+    /// Unix milliseconds of the last write that armed the write-kick, or
+    /// `None` when nothing is pending. The shells read this as the real-time
+    /// push's trigger: every content write arms it, a flush disarms it.
+    pub fn dirty_since_ms(&self) -> Option<i64> {
+        self.dirty().since_ms
     }
 
     pub fn has_pending(&self) -> bool {

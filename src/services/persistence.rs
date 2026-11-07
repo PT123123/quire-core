@@ -88,6 +88,10 @@ struct Dirty {
     queue: Vec<Change>,
     /// Stamp of the first change in the current burst; `None` = clean.
     since_ms: Option<i64>,
+    /// Unix ms of the last content write — the write-kick's independent
+    /// stamp. A flush does not clear it (the push the shell owes has not run
+    /// yet, dirty-or-not); the shell clears it when the push goes out.
+    content_dirty_ms: Option<i64>,
 }
 
 /// Rotating state of the periodic snapshot. `last_ms` is when the last one
@@ -201,6 +205,19 @@ impl PersistenceService {
             if !quiet && dirty.since_ms.is_none() && !batch.is_empty() {
                 dirty.since_ms = Some(now);
             }
+            // The write-kick's independent stamp: armed by content writes only
+            // — settings rows are bookkeeping (the peers table writes one every
+            // beat), quiet batches are the merge's own rows — and refreshed on
+            // every such write, which makes it the typing debounce. A flush
+            // does not clear it (the push the shell owes has not run yet,
+            // dirty-or-not); the shell clears it when the push goes out.
+            if !quiet
+                && batch
+                    .iter()
+                    .any(|change| !matches!(change, Change::SettingSet { .. }))
+            {
+                dirty.content_dirty_ms = Some(now);
+            }
             dirty.queue.extend(batch);
         }
     }
@@ -210,6 +227,19 @@ impl PersistenceService {
     /// push's trigger: every content write arms it, a flush disarms it.
     pub fn dirty_since_ms(&self) -> Option<i64> {
         self.dirty().since_ms
+    }
+
+    /// Unix ms of the last content write, for the shells' write-kick — armed
+    /// by every non-bookkeeping write, refreshed on each one (the typing
+    /// debounce), untouched by flushes. Cleared by the shell when the push
+    /// goes out.
+    pub fn content_dirty_since_ms(&self) -> Option<i64> {
+        self.dirty().content_dirty_ms
+    }
+
+    /// The push the stamp asked for has been queued; the stamp is consumed.
+    pub fn clear_content_dirty(&self) {
+        self.dirty().content_dirty_ms = None;
     }
 
     pub fn has_pending(&self) -> bool {

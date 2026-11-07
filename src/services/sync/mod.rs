@@ -36,3 +36,16 @@ pub mod transport;
 pub const SYNC_PORT: u16 = 5878;
 /// The UDP port discovery announcements go out on.
 pub const DISCOVERY_PORT: u16 = 5879;
+/// The multicast group discovery announcements also go out on.
+///
+/// A beat used to travel broadcast alone, and an Android Wi-Fi driver that
+/// filters it — several do to save power, and the app may hold no multicast
+/// lock — left that device announcing into the void. A group inside
+/// `224.0.0.0/24` survives where other groups are rejected by some Android
+/// devices, the lesson LocalSend's protocol records in its own defaults, so
+/// every beat now takes both roads: the listener joins the group, and either
+/// road arriving is enough for the hello exchange to take over from there
+/// ([`transport::hello_peer`]). `.178` keeps this app clear of the neighbours
+/// on the same range — LocalSend sits on `.167`, mDNS on `.251` — so a
+/// Foreign packet is a parse failure, never a mistaken pairing.
+pub const DISCOVERY_MULTICAST_GROUP: std::net::Ipv4Addr = std::net::Ipv4Addr::new(224, 0, 0, 178);

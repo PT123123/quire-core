@@ -13,8 +13,10 @@
 // repository instead.
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, Sender};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::model::SyncSnapshot;
 use super::server::SyncServer;
@@ -208,8 +210,24 @@ impl Engine {
         // discovery: announce + listen
         transport::spawn_announcer(self_info.clone(), Duration::from_secs(4));
         let jobs_listen = jobs.clone();
+        let me = self_info.clone();
+        let hellos: Mutex<HashMap<String, Instant>> = Mutex::new(HashMap::new());
         transport::spawn_listener(self_info.id.clone(), move |device, ip| {
-            let _ = jobs_listen.send(Job::Discovered { device, ip });
+            let _ = jobs_listen.send(Job::Discovered { device: device.clone(), ip: ip.clone() });
+            // A heard beat is also a question to answer: speak over TCP so a
+            // peer whose own beats never arrive — a filtered broadcast, the
+            // ordinary case on a phone without the multicast lock — still
+            // learns this device, and the answer re-learns its card fresh.
+            // Throttled to one exchange per quiet window, because the beat
+            // itself arrives every four seconds and one hello per twenty is
+            // all the freshness the sixty-second window needs.
+            let due = hellos
+                .lock()
+                .map(|mut last| hello_due(&mut last, &device.id, Instant::now()))
+                .unwrap_or(false);
+            if due {
+                transport::hello_peer(&me, &device, &ip, &jobs_listen);
+            }
         });
 
         // the worker: one sync cycle at a time, in request order
@@ -413,4 +431,41 @@ fn sync_with(peer: &PeerRecord, jobs: &Sender<Job>) {
             tasks = merged.tasks.len()
         ),
     });
+}
+
+/// How long a peer must stay quiet before it may be hello'd again. The beat
+/// arrives every four seconds; the sixty-second freshness window the shells
+/// draw as 在线 needs one confirmed exchange per twenty, not one per beat.
+const HELLO_THROTTLE: Duration = Duration::from_secs(20);
+
+/// Whether `id` may hello now — one hello per peer per [`HELLO_THROTTLE`],
+/// decided by the map the listener thread keeps. `true` also stamps the map,
+/// so the caller does not need a second lock round.
+fn hello_due(last: &mut HashMap<String, Instant>, id: &str, now: Instant) -> bool {
+    match last.get(id) {
+        Some(at) if now.duration_since(*at) < HELLO_THROTTLE => false,
+        _ => {
+            last.insert(id.to_string(), now);
+            true
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One exchange per quiet window: the first ask goes, the one right behind
+    /// it waits, and once the window has passed the peer may be spoken to
+    /// again — the stamp moving is what makes that third ask pass.
+    #[test]
+    fn a_peer_hellos_once_per_quiet_window() {
+        let mut last = HashMap::new();
+        let now = Instant::now();
+        assert!(hello_due(&mut last, "dev-a", now));
+        assert!(!hello_due(&mut last, "dev-a", now));
+        // A different peer is not made to wait for another's window.
+        assert!(hello_due(&mut last, "dev-b", now));
+        assert!(hello_due(&mut last, "dev-a", now + HELLO_THROTTLE));
+    }
 }

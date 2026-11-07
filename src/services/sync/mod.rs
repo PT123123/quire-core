@@ -26,6 +26,8 @@
 // that thread; background threads only ever move bytes and JSON.
 
 pub mod engine;
+#[cfg(windows)]
+pub mod firewall;
 pub mod merge;
 pub mod model;
 pub mod server;

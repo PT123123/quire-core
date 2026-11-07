@@ -5,11 +5,17 @@
 // nothing else, so the Android `.so` links it without a TLS story.
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpStream, UdpSocket};
+use std::net::{Ipv4Addr, TcpStream, UdpSocket};
+use std::sync::mpsc::Sender;
 use std::time::Duration;
 
-use super::engine::DeviceInfo;
-use super::DISCOVERY_PORT;
+use super::engine::{DeviceInfo, Job};
+use super::{DISCOVERY_MULTICAST_GROUP, DISCOVERY_PORT, SYNC_PORT};
+
+/// How long a hello may take before the answer is worthless — a device that
+/// needs longer than this on its own LAN is a device the next beat finds
+/// again anyway.
+const HELLO_TIMEOUT: Duration = Duration::from_secs(3);
 
 fn connect(host: &str, port: u16, timeout: Duration) -> Result<TcpStream, String> {
     let addr = (host, port);
@@ -107,6 +113,12 @@ fn read_response(stream: TcpStream) -> Result<(u16, Vec<u8>), String> {
 /// Broadcast this device's info every `interval` until the process ends.
 /// A datagram that fails (no Wi-Fi, airplane mode) just skips a beat — the
 /// loop is deliberately dumb so it can run forever.
+///
+/// Every beat takes both roads: limited broadcast for the networks that pass
+/// it, and the [`DISCOVERY_MULTICAST_GROUP`] for the drivers that filter
+/// broadcast but pass a subscribed group. A send that fails on one road still
+/// goes out on the other, and the loop does not care which — the listener
+/// joins the group itself, so no road needs coordinating with anything.
 pub fn spawn_announcer(info: DeviceInfo, interval: Duration) {
     std::thread::Builder::new()
         .name("sync-announce".into())
@@ -119,11 +131,18 @@ pub fn spawn_announcer(info: DeviceInfo, interval: Duration) {
                 }
             };
             socket.set_broadcast(true).ok();
+            // The beat is for others; hearing it back is this device's own
+            // id filtered anyway, but not sending it is cheaper than parsing it.
+            socket.set_multicast_loop_v4(false).ok();
             let payload = info.to_json();
             loop {
                 let _ = socket.send_to(
                     payload.as_bytes(),
                     ("255.255.255.255", DISCOVERY_PORT),
+                );
+                let _ = socket.send_to(
+                    payload.as_bytes(),
+                    (DISCOVERY_MULTICAST_GROUP, DISCOVERY_PORT),
                 );
                 std::thread::sleep(interval);
             }
@@ -144,6 +163,12 @@ pub fn spawn_listener(self_id: String, on_seen: impl Fn(DeviceInfo, String) + Se
                     return;
                 }
             };
+            // The second road in. Joining is best effort: when no interface
+            // answers (a network that suppresses group membership), broadcast
+            // reception is what remains — exactly what this socket did before
+            // the group existed. A device that filters broadcast but passes
+            // the group is the case the join is here for.
+            let _ = socket.join_multicast_v4(&DISCOVERY_MULTICAST_GROUP, &Ipv4Addr::UNSPECIFIED);
             let mut buf = [0u8; 2048];
             loop {
                 let (n, from) = match socket.recv_from(&mut buf) {
@@ -163,6 +188,48 @@ pub fn spawn_listener(self_id: String, on_seen: impl Fn(DeviceInfo, String) + Se
                     continue;
                 }
                 on_seen(device, from.ip().to_string());
+            }
+        })
+        .ok();
+}
+
+/// Answer an announcement the way it begs to be answered: a unicast hello to
+/// the announcer's HTTP server, carrying this device's own card.
+///
+/// Discovery used to be two blind broadcasts — each side visible only when the
+/// *other* side's beat arrived, so a driver that filters broadcast (and
+/// Android's do, unless the shell holds the multicast lock) left one device
+/// announcing into the void and the other hearing nothing either. The hello
+/// turns one received beat into a conversation. Whoever hears a beat speaks
+/// over TCP — a channel no Wi-Fi driver filters — to the announcer's own
+/// server; that server records the sender and answers with its card, and the
+/// caller records the answer. A single packet landing in either direction is
+/// therefore enough for both sides to hold each other, fresh.
+///
+/// One hello per beat, not one per exchange: the throttle in the caller keeps
+/// this at one POST per quiet window per peer, and the server's answer never
+/// triggers a hello of its own — the reply is a response, not an announcement,
+/// which is what keeps two devices from talking each other into a loop.
+pub fn hello_peer(me: &DeviceInfo, device: &DeviceInfo, ip: &str, jobs: &Sender<Job>) {
+    let me = me.clone();
+    let device = device.clone();
+    let ip = ip.to_string();
+    let jobs = jobs.clone();
+    std::thread::Builder::new()
+        .name("sync-hello".into())
+        .spawn(move || {
+            // A code without a port names [`SYNC_PORT`]; an announcement always
+            // carries one, but a QR-built card may not — same door, same rule.
+            let port = if device.port == 0 { SYNC_PORT } else { device.port };
+            let answer = match http_post(&ip, port, "/sync/hello", &me.to_json(), HELLO_TIMEOUT) {
+                Ok((200, body)) => DeviceInfo::from_json(&body).ok(),
+                _ => None,
+            };
+            if let Some(seen) = answer {
+                // The card from the answer, keyed by the address it was asked
+                // at — the sender's real LAN address, which is the one fact a
+                // broadcast datagram also carries.
+                let _ = jobs.send(Job::Discovered { device: seen, ip });
             }
         })
         .ok();

@@ -1,4 +1,4 @@
-// The inbound half of the sync protocol: a std::net HTTP server with five
+// The inbound half of the sync protocol: a std::net HTTP server with six
 // endpoints, mounted on a thread for the whole run while sync is enabled.
 // Every endpoint that touches the workspace answers through the engine's
 // job channel — the workspace itself is UI-thread property, so the socket
@@ -169,17 +169,23 @@ impl SyncServer {
                     None => respond_text(&stream, 404, "no such attachment"),
                 }
             }
-            ("POST", "/sync/pair") => {
+            ("POST", "/sync/hello") => {
+                // Discovery's answer half: a hello arrives over unicast TCP —
+                // the channel no Wi-Fi driver filters — carrying the sender's
+                // card and coming from the sender's real address. Record the
+                // sender, answer with this device's card. A hello never
+                // triggers a hello: the answer is a response, not an
+                // announcement (the same rule LocalSend's protocol names as
+                // `announce: false`), so two devices cannot talk each other
+                // into a loop, and the caller's next hello is a fresh exchange.
                 let (status, text) = match DeviceInfo::from_json(&body) {
                     Ok(device) => {
                         let ip = stream
                             .peer_addr()
                             .map(|a| a.ip().to_string())
                             .unwrap_or_default();
-                        match ask(&self.tx, |reply| Job::InboundPair { device, ip, reply }) {
-                            Some(true) => (200, "ok".into()),
-                            _ => (503, "pairing refused".into()),
-                        }
+                        let _ = self.tx.send(Job::Discovered { device, ip });
+                        (200, self.self_info.to_json())
                     }
                     Err(e) => (400, e),
                 };
@@ -188,7 +194,7 @@ impl SyncServer {
             ("GET", "/") | ("GET", "/sync") => respond_text(
                 &stream,
                 200,
-                "Quire LAN sync\n\nGET  /sync/info             this device\nGET  /sync/snapshot       the workspace snapshot\nPOST /sync/snapshot       merge a snapshot and answer the merged one\nGET  /sync/attachment/<id> one attachment's bytes\nPOST /sync/pair           pair with the sending device\n",
+                "Quire LAN sync\n\nGET  /sync/info             this device\nGET  /sync/snapshot       the workspace snapshot\nPOST /sync/snapshot       merge a snapshot and answer the merged one\nGET  /sync/attachment/<id> one attachment's bytes\nPOST /sync/pair           pair with the sending device\nPOST /sync/hello          discovery's unicast answer: record the sender, answer its card\n",
             ),
             _ => respond_text(&stream, 404, "not found"),
         };
@@ -275,4 +281,81 @@ fn respond_bytes(stream: &TcpStream, status: u16, body: &[u8]) -> std::io::Resul
     s.write_all(head.as_bytes())?;
     s.write_all(body)?;
     s.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::transport;
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+
+    /// The discovery conversation, end to end over a real socket: the caller
+    /// POSTs its card, the server answers 200 with *its* card, and the posted
+    /// card lands on the job channel as a `Discovered` from the caller's own
+    /// address — the one fact a unicast request carries that a filtered
+    /// broadcast never could.
+    #[test]
+    fn a_hello_answers_its_card_and_records_the_sender() {
+        let listener = SyncServer::bind(0).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let me = DeviceInfo {
+            id: "server-device".into(),
+            name: "Server".into(),
+            kind: "test".into(),
+            port: 5878,
+        };
+        let (job_tx, job_rx) = channel();
+        let server = SyncServer {
+            self_info: me.clone(),
+            tx: job_tx,
+        };
+        std::thread::spawn(move || server.serve(listener));
+
+        let visitor = DeviceInfo {
+            id: "visitor-device".into(),
+            name: "Visitor".into(),
+            kind: "test".into(),
+            port: 5878,
+        };
+        let (status, body) =
+            transport::http_post("127.0.0.1", port, "/sync/hello", &visitor.to_json(), Duration::from_secs(5))
+                .expect("hello the server");
+        assert_eq!(status, 200, "a hello answers itself: {body}");
+        let answered = DeviceInfo::from_json(&body).expect("the answer parses");
+        assert_eq!(answered, me, "the answer is the server's own card");
+
+        match job_rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(Job::Discovered { device, ip }) => {
+                assert_eq!(device, visitor, "the posted card is what travelled");
+                assert_eq!(ip, "127.0.0.1", "the sender's address came from the socket");
+            }
+            Ok(_) => panic!("a hello records the sender, and nothing else arrived first"),
+            Err(e) => panic!("no job arrived for the hello: {e}"),
+        }
+    }
+
+    /// A body that is not a device card is refused loudly, not silently
+    /// recorded: a foreign packet on this port must never become a peer row.
+    #[test]
+    fn a_hello_with_an_unreadable_body_is_a_400() {
+        let listener = SyncServer::bind(0).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (job_tx, _job_rx) = channel();
+        let server = SyncServer {
+            self_info: DeviceInfo {
+                id: "server-device".into(),
+                name: "Server".into(),
+                kind: "test".into(),
+                port: 5878,
+            },
+            tx: job_tx,
+        };
+        std::thread::spawn(move || server.serve(listener));
+
+        let (status, _body) =
+            transport::http_post("127.0.0.1", port, "/sync/hello", "{not a card", Duration::from_secs(5))
+                .expect("the refusal still answers");
+        assert_eq!(status, 400);
+    }
 }

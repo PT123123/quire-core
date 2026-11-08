@@ -124,10 +124,18 @@ pub enum Job {
         ip: String,
         reply: Sender<bool>,
     },
-    /// A device was heard on the wire (or probed by hand).
+    /// A device was heard on the wire (or probed by hand). `via_hello` marks
+    /// the unicast `/sync/hello` route: the only discovery channel a
+    /// broadcast-filtered phone has, and the one route a one-off probe — a
+    /// script, a port scanner — can also speak. A hello from a device the
+    /// book has never met records it **unpaired**: it becomes a full peer on
+    /// its first successful round (the promotion lives in the shells), and
+    /// otherwise evaporates on the TTLs below instead of squatting in the
+    /// book forever.
     Discovered {
         device: DeviceInfo,
         ip: String,
+        via_hello: bool,
     },
     /// A push-only round's answer: the peer merged this side's snapshot and
     /// the answered state is what both sides now agree on. The shell writes
@@ -201,6 +209,76 @@ pub fn now_rfc3339() -> String {
     format!("{year:04}-{month:02}-{d:02} {h:02}:{m:02}")
 }
 
+/// Peer-book lifetimes. A book row is a cache of "this device was on this
+/// LAN speaking this protocol", not a contract — a row that has not been
+/// heard from in days is a guess about an address that DHCP may have
+/// reassigned, and dialing stale rows on every write-kick is why the
+/// real-time push used to queue behind a wall of two-second timeouts.
+///
+/// Three numbers, one direction (a row only ever ages out; any sighting
+/// resets it):
+/// - [`PEER_UNPAIRED_TTL_SECS`] — a hello-only stranger (never yet had one
+///   successful round) vanishes a day after its last sighting.
+/// - [`PEER_STALE_SECS`] — even a paired row stops being dialed by the
+///   automatic rounds after a week of silence; the device's own return
+///   (its beats, its reconcile round) recovers everything a skipped push
+///   would have carried.
+/// - [`PEER_PRUNE_SECS`] — two weeks of silence and the row leaves the book
+///   entirely; a reinstall mints a new id anyway.
+pub const PEER_UNPAIRED_TTL_SECS: u64 = 24 * 3600;
+pub const PEER_STALE_SECS: u64 = 7 * 24 * 3600;
+pub const PEER_PRUNE_SECS: u64 = 14 * 24 * 3600;
+
+/// How fresh an unpaired row must be for the automatic rounds to dial it:
+/// a hello just arrived means the peer is demonstrably there, and one round
+/// is what promotes it. A stale unpaired row is a probe's residue.
+const PEER_FRESH_SECS: u64 = 60;
+
+/// Whether an **automatic** round may dial this row now. The manual 刷新 is
+/// deliberately not filtered by this — the press is the user's will, stated.
+pub fn auto_round_eligible(peer: &PeerRecord, now: u64) -> bool {
+    if peer.last_seen == 0 {
+        // Never heard from: a hand-entered address. Dialing it is the intent
+        // the pairing stated; there is nothing to time out except the intent.
+        return peer.paired;
+    }
+    let age = now.saturating_sub(peer.last_seen);
+    if age >= PEER_STALE_SECS {
+        return false;
+    }
+    if !peer.paired && age >= PEER_FRESH_SECS {
+        return false;
+    }
+    true
+}
+
+/// The book minus its dead rows: anything silent for [`PEER_PRUNE_SECS`],
+/// and the hello-only strangers that outlived [`PEER_UNPAIRED_TTL_SECS`].
+/// Called by the shells when they next write the book; a row that is simply
+/// *stale* (but paired and under two weeks) stays — the 同步 page is also
+/// the record of what one has synced with.
+pub fn prune_peers(peers: Vec<PeerRecord>, now: u64) -> Vec<PeerRecord> {
+    peers
+        .into_iter()
+        .filter(|peer| {
+            if peer.last_seen == 0 {
+                return true;
+            }
+            let age = now.saturating_sub(peer.last_seen);
+            if age >= PEER_PRUNE_SECS {
+                return false;
+            }
+            !(!peer.paired && age >= PEER_UNPAIRED_TTL_SECS)
+        })
+        .collect()
+}
+
+/// How long the server thread retries its bind before giving up. A previous
+/// session's ghost — its job channel dead, its server exiting on the next
+/// probe — holds the port for at most one probe window; a fresh engine that
+/// starts inside that window waits here rather than running engine-less.
+const BIND_RETRY_SECS: u64 = 120;
+
 impl Engine {
     /// Start the four threads. Called once per run from the controller with
     /// the channel ends the pump will drain. Returns the command channel the
@@ -218,16 +296,30 @@ impl Engine {
             .spawn(super::firewall::ensure_rules)
             .ok();
 
-        // inbound HTTP
-        let server = super::server::SyncServer {
-            self_info: self_info.clone(),
-            tx: jobs.clone(),
-        };
+        // inbound HTTP. The bind retries: the port may be held by the ghost
+        // of a previous session (see the shutdown flag on `SyncServer`) — the
+        // ghost exits on the next peer probe, and this thread takes over
+        // rather than leaving a running engine without a server.
+        let server = super::server::SyncServer::new(self_info.clone(), jobs.clone());
         std::thread::Builder::new()
             .name("sync-server".into())
-            .spawn(move || match SyncServer::bind(SYNC_PORT) {
-                Ok(listener) => server.serve(listener),
-                Err(e) => eprintln!("quire: sync server not started: {e}"),
+            .spawn(move || {
+                let started = std::time::Instant::now();
+                let listener = loop {
+                    match SyncServer::bind(SYNC_PORT) {
+                        Ok(listener) => break Ok(listener),
+                        Err(e) => {
+                            if started.elapsed().as_secs() >= BIND_RETRY_SECS {
+                                break Err(e);
+                            }
+                            std::thread::sleep(Duration::from_secs(2));
+                        }
+                    }
+                };
+                match listener {
+                    Ok(listener) => server.serve(listener),
+                    Err(e) => eprintln!("quire: sync server not started: {e}"),
+                }
             })
             .ok();
 
@@ -237,7 +329,11 @@ impl Engine {
         let me = self_info.clone();
         let hellos: Mutex<HashMap<String, Instant>> = Mutex::new(HashMap::new());
         transport::spawn_listener(self_info.id.clone(), move |device, ip| {
-            let _ = jobs_listen.send(Job::Discovered { device: device.clone(), ip: ip.clone() });
+            let _ = jobs_listen.send(Job::Discovered {
+                device: device.clone(),
+                ip: ip.clone(),
+                via_hello: false,
+            });
             // A heard beat is also a question to answer: speak over TCP so a
             // peer whose own beats never arrive — a filtered broadcast, the
             // ordinary case on a phone without the multicast lock — still
@@ -254,7 +350,12 @@ impl Engine {
             }
         });
 
-        // the worker: one sync cycle at a time, in request order
+        // the worker: one sync cycle at a time *per peer*, peers in parallel.
+        // A round against a dead address holds its own thread and nothing
+        // else; the alive device the user is waiting for no longer queues
+        // behind a wall of two-second timeouts. The workspace steps the
+        // rounds need still cross the one job channel, so the pump serializes
+        // them exactly as before — the parallelism is in the wire waits only.
         let (cmd_tx, cmd_rx): (Sender<Cmd>, Receiver<Cmd>) = std::sync::mpsc::channel();
         let jobs_worker = jobs.clone();
         let me = self_info.clone();
@@ -262,11 +363,16 @@ impl Engine {
             .name("sync-worker".into())
             .spawn(move || {
                 while let Ok(cmd) = cmd_rx.recv() {
-                    match cmd {
-                        Cmd::SyncWith(peer) => sync_with(&peer, &jobs_worker),
-                        Cmd::PushWith(peer) => push_with(&peer, &jobs_worker),
-                        Cmd::PairWith(peer) => pair_with(&me, &peer, &jobs_worker),
-                    }
+                    let jobs_round = jobs_worker.clone();
+                    let me_round = me.clone();
+                    std::thread::Builder::new()
+                        .name("sync-round".into())
+                        .spawn(move || match cmd {
+                            Cmd::SyncWith(peer) => sync_with(&peer, &jobs_round),
+                            Cmd::PushWith(peer) => push_with(&peer, &jobs_round),
+                            Cmd::PairWith(peer) => pair_with(&me_round, &peer, &jobs_round),
+                        })
+                        .ok();
                 }
             })
             .ok();
@@ -677,5 +783,58 @@ mod tests {
             vec!["tablet", "desktop-new", "phone-old"],
             "one row per address, the freshest of each, alive first: {ids:?}"
         );
+    }
+
+    /// A peer that has gone quiet ages out of the *automatic* rounds on the
+    /// three-tier clock: a paired row dials for a week, an unpaired stranger
+    /// only while its hello is fresh, and anything two weeks gone is pruned
+    /// from the book outright. The manual refresh sees none of this.
+    #[test]
+    fn the_book_ages_out_on_three_tiers() {
+        let now = 10_000_000u64;
+        let row = |paired: bool, seen: u64| PeerRecord {
+            id: format!("dev-{paired}-{seen}"),
+            name: "X".into(),
+            kind: String::new(),
+            ip: "***REMOVED***".into(),
+            port: 5878,
+            paired,
+            last_seen: seen,
+            last_sync: String::new(),
+        };
+        let fresh_pair = row(true, now - 10);
+        let week_gone = row(true, now - PEER_STALE_SECS - 10);
+        let fresh_stranger = row(false, now - 10);
+        let stale_stranger = row(false, now - PEER_UNPAIRED_TTL_SECS - 10);
+        let hand_entered = PeerRecord {
+            last_seen: 0,
+            ..row(true, 0)
+        };
+
+        assert!(auto_round_eligible(&fresh_pair, now));
+        assert!(!auto_round_eligible(&week_gone, now), "a week of silence is not dialed");
+        assert!(auto_round_eligible(&fresh_stranger, now), "a fresh hello gets its one round");
+        assert!(!auto_round_eligible(&stale_stranger, now), "an unproven stranger goes quiet");
+        assert!(auto_round_eligible(&hand_entered, now), "a hand-entered address keeps its intent");
+
+        // The prune takes the two-week rows and the day-old strangers; the
+        // paired-but-week-gone row stays in the book (the page is also the
+        // record of what one has synced with).
+        let book = vec![
+            fresh_pair.clone(),
+            week_gone.clone(),
+            stale_stranger.clone(),
+            hand_entered.clone(),
+        ];
+        let kept = prune_peers(book, now);
+        let ids: Vec<&str> = kept.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids.len(), 3, "the stranger and nothing paired left: {ids:?}");
+        assert!(kept.iter().any(|p| p.id == week_gone.id));
+        assert!(kept.iter().any(|p| p.id == hand_entered.id));
+        assert!(!kept.iter().any(|p| p.id == stale_stranger.id));
+
+        // Two weeks takes even the paired row.
+        let long_gone = row(true, now - PEER_PRUNE_SECS - 10);
+        assert!(prune_peers(vec![long_gone], now).is_empty());
     }
 }

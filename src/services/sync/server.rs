@@ -6,7 +6,9 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
+use std::time::Duration;
 
 const MAX_REQUEST_BODY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_REQUEST_LINE_BYTES: usize = 4 * 1024;
@@ -20,19 +22,50 @@ use super::engine::{DeviceInfo, Job, PeerRecord};
 pub struct SyncServer {
     pub self_info: DeviceInfo,
     pub tx: Sender<Job>,
+    /// Set the moment a job send fails — the receiver half lives in the
+    /// session's pump, so a failed send means the session that owned this
+    /// engine is gone. The serve loop watches the flag and exits, releasing
+    /// the port instead of squatting it forever: a ghost server answering
+    /// `info 200 / snapshot 503` while the real engine cannot bind is how a
+    /// phone went permanently half-dead (the restart-only cure).
+    pub dead: std::sync::Arc<AtomicBool>,
 }
 
 impl SyncServer {
+    /// A server with a fresh death watch, shared with every connection it
+    /// spawns. The usual constructor; the struct literal remains for tests
+    /// that want to wire the flag themselves.
+    pub fn new(self_info: DeviceInfo, tx: Sender<Job>) -> Self {
+        SyncServer {
+            self_info,
+            tx,
+            dead: std::sync::Arc::new(AtomicBool::new(false)),
+        }
+    }
+
     pub fn bind(port: u16) -> Result<TcpListener, String> {
         TcpListener::bind(("0.0.0.0", port)).map_err(|e| format!("sync bind: {e}"))
     }
 
-    /// Serve forever on an already-bound listener (the caller spawns the
-    /// thread; `services::lan_server` has the same shape).
+    /// Serve until the job channel dies (see `dead`). The listener runs
+    /// non-blocking and the loop re-checks the death flag every wake, so the
+    /// exit never waits for a next connection that may never come: the port
+    /// is released within a poll interval of the session's death, whether or
+    /// not anyone probes meanwhile.
     pub fn serve(&self, listener: TcpListener) {
+        let _ = listener.set_nonblocking(true);
         let active = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        for stream in listener.incoming() {
-            let Ok(stream) = stream else { continue };
+        loop {
+            if self.dead.load(Ordering::Acquire) {
+                break;
+            }
+            let stream = match listener.accept() {
+                Ok((stream, _)) => stream,
+                Err(_) => {
+                    std::thread::sleep(Duration::from_millis(100));
+                    continue;
+                }
+            };
             let previous = active.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             if previous >= MAX_ACTIVE_CONNECTIONS {
                 active.fetch_sub(1, std::sync::atomic::Ordering::Release);
@@ -42,6 +75,7 @@ impl SyncServer {
             let server = SyncServer {
                 self_info: self.self_info.clone(),
                 tx: self.tx.clone(),
+                dead: self.dead.clone(),
             };
             let active = active.clone();
             std::thread::spawn(move || {
@@ -118,7 +152,9 @@ impl SyncServer {
             ("GET", "/sync/info") => {
                 respond_text(&stream, 200, &self.self_info.to_json())
             }
-            ("GET", "/sync/snapshot") => match ask(&self.tx, |reply| Job::ExportSnapshot { reply }) {
+            ("GET", "/sync/snapshot") => match ask(&self.tx, &self.dead, |reply| {
+                Job::ExportSnapshot { reply }
+            }) {
                 Some(snap) => respond_text(&stream, 200, &snap.to_json()),
                 None => respond_text(&stream, 503, "the app is shutting down"),
             },
@@ -144,7 +180,7 @@ impl SyncServer {
                             last_seen: super::engine::now_unix(),
                             last_sync: String::new(),
                         };
-                        match ask(&self.tx, |reply| Job::ApplyRemote {
+                        match ask(&self.tx, &self.dead, |reply| Job::ApplyRemote {
                             peer,
                             snapshot: snap,
                             bytes: Vec::new(),
@@ -164,7 +200,7 @@ impl SyncServer {
                     .strip_prefix("/sync/attachment/")
                     .and_then(|s| s.parse::<u64>().ok())
                     .unwrap_or(0);
-                match ask(&self.tx, |reply| Job::AttachmentBytes { id, reply }) {
+                match ask(&self.tx, &self.dead, |reply| Job::AttachmentBytes { id, reply }) {
                     Some(bytes) => respond_bytes(&stream, 200, &bytes),
                     None => respond_text(&stream, 404, "no such attachment"),
                 }
@@ -184,7 +220,14 @@ impl SyncServer {
                             .peer_addr()
                             .map(|a| a.ip().to_string())
                             .unwrap_or_default();
-                        let _ = self.tx.send(Job::Discovered { device, ip });
+                        // `via_hello: true` — the shells record a stranger
+                        // heard this way as unpaired, on the TTLs, instead of
+                        // a permanent row (engine.rs, Job::Discovered).
+                        let _ = self.tx.send(Job::Discovered {
+                            device,
+                            ip,
+                            via_hello: true,
+                        });
                         (200, self.self_info.to_json())
                     }
                     Err(e) => (400, e),
@@ -198,7 +241,7 @@ impl SyncServer {
                             .peer_addr()
                             .map(|a| a.ip().to_string())
                             .unwrap_or_default();
-                        match ask(&self.tx, |reply| Job::InboundPair { device, ip, reply }) {
+                        match ask(&self.tx, &self.dead, |reply| Job::InboundPair { device, ip, reply }) {
                             Some(true) => (200, "ok".into()),
                             _ => (503, "pairing refused".into()),
                         }
@@ -229,10 +272,20 @@ impl SyncSnapshotIn {
 }
 
 /// Ask the UI thread and block on the answer. `make` builds the job around a
-/// fresh reply channel; `None` means the app went away mid-request.
-fn ask<T>(tx: &Sender<Job>, make: impl FnOnce(mpsc::Sender<T>) -> Job) -> Option<T> {
+/// fresh reply channel; `None` means the answer never came. A send failure is
+/// the special case that matters: the receiver half lives in the session's
+/// pump, so a failed send means the session is gone — the flag goes up, and
+/// the serve loop releases the port on its next check (see `SyncServer::dead`).
+fn ask<T>(
+    tx: &Sender<Job>,
+    dead: &AtomicBool,
+    make: impl FnOnce(mpsc::Sender<T>) -> Job,
+) -> Option<T> {
     let (reply_tx, reply_rx) = std::sync::mpsc::channel();
-    tx.send(make(reply_tx)).ok()?;
+    if tx.send(make(reply_tx)).is_err() {
+        dead.store(true, Ordering::Release);
+        return None;
+    }
     reply_rx.recv().ok()
 }
 
@@ -322,10 +375,7 @@ mod tests {
             port: 5878,
         };
         let (job_tx, job_rx) = channel();
-        let server = SyncServer {
-            self_info: me.clone(),
-            tx: job_tx,
-        };
+        let server = SyncServer::new(me.clone(), job_tx);
         std::thread::spawn(move || server.serve(listener));
 
         let visitor = DeviceInfo {
@@ -342,9 +392,10 @@ mod tests {
         assert_eq!(answered, me, "the answer is the server's own card");
 
         match job_rx.recv_timeout(Duration::from_secs(5)) {
-            Ok(Job::Discovered { device, ip }) => {
+            Ok(Job::Discovered { device, ip, via_hello }) => {
                 assert_eq!(device, visitor, "the posted card is what travelled");
                 assert_eq!(ip, "127.0.0.1", "the sender's address came from the socket");
+                assert!(via_hello, "a hello marks its sender hello-only");
             }
             Ok(_) => panic!("a hello records the sender, and nothing else arrived first"),
             Err(e) => panic!("no job arrived for the hello: {e}"),
@@ -358,15 +409,15 @@ mod tests {
         let listener = SyncServer::bind(0).unwrap();
         let port = listener.local_addr().unwrap().port();
         let (job_tx, _job_rx) = channel();
-        let server = SyncServer {
-            self_info: DeviceInfo {
+        let server = SyncServer::new(
+            DeviceInfo {
                 id: "server-device".into(),
                 name: "Server".into(),
                 kind: "test".into(),
                 port: 5878,
             },
-            tx: job_tx,
-        };
+            job_tx,
+        );
         std::thread::spawn(move || server.serve(listener));
 
         let (status, _body) =
@@ -393,10 +444,7 @@ mod tests {
             port: 5878,
         };
         let (job_tx, job_rx) = channel();
-        let server = SyncServer {
-            self_info: me,
-            tx: job_tx,
-        };
+        let server = SyncServer::new(me, job_tx);
         std::thread::spawn(move || server.serve(listener));
 
         let visitor = DeviceInfo {
@@ -443,5 +491,47 @@ mod tests {
             .expect("the request thread ends")
             .expect("the pair request answers");
         assert_eq!(status, 200, "{body}");
+    }
+
+    /// The server dies with its job channel. The half-dead phone this test
+    /// memorializes: a session went away, its pump stopped answering, but the
+    /// server thread kept the port — answering `info 200 / snapshot 503`
+    /// forever while the next session's bind failed and the device synced
+    /// with nobody until a full app restart. Now the first failed job send
+    /// raises the death flag, and the loop below it ends on the next probe.
+    #[test]
+    fn a_server_whose_job_channel_died_releases_the_port() {
+        let listener = SyncServer::bind(0).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (job_tx, job_rx) = channel();
+        let server = SyncServer::new(
+            DeviceInfo {
+                id: "server-device".into(),
+                name: "Server".into(),
+                kind: "test".into(),
+                port: 5878,
+            },
+            job_tx,
+        );
+        let serving = std::thread::spawn(move || server.serve(listener));
+
+        // The session goes away: the receiver half drops. The very next
+        // snapshot probe must answer the shutdown 503 and end the server.
+        drop(job_rx);
+        let (status, _body) =
+            transport::http_get("127.0.0.1", port, "/sync/snapshot", Duration::from_secs(5))
+                .expect("the dying server still answers this one request");
+        assert_eq!(status, 503);
+
+        // std has no join-with-timeout; poll instead. A few hundred
+        // milliseconds is generous for a loop that ends on one flag check.
+        for _ in 0..50 {
+            if serving.is_finished() {
+                serving.join().expect("the server thread ended cleanly");
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        panic!("the serve loop kept squatting the port after the session died");
     }
 }

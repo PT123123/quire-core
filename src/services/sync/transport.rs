@@ -276,8 +276,14 @@ pub fn hello_peer(me: &DeviceInfo, device: &DeviceInfo, ip: &str, jobs: &Sender<
             if let Some(seen) = answer {
                 // The card from the answer, keyed by the address it was asked
                 // at — the sender's real LAN address, which is the one fact a
-                // broadcast datagram also carries.
-                let _ = jobs.send(Job::Discovered { device: seen, ip });
+                // broadcast datagram also carries. `via_hello: true`: first
+                // contact made by unicast starts the stranger on the
+                // unpaired TTLs, not a permanent row (engine.rs).
+                let _ = jobs.send(Job::Discovered {
+                    device: seen,
+                    ip,
+                    via_hello: true,
+                });
             }
         })
         .ok();

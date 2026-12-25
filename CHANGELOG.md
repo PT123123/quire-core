@@ -2,6 +2,34 @@
 
 ## Unreleased
 
+### A public Wi-Fi is still a LAN: the inbound rules cover every profile and stop at the subnet (ADR-0007)
+
+- `ensure_rules` now adds the three inbound rules as
+  `profile=any remoteip=localsubnet`, under the new name `Quire-LAN-sync-lan`.
+  Windows marks most home Wi-Fi networks **public** until someone changes it,
+  and the previous `profile=private` rules matched nothing there: the sockets
+  bound, `wf.msc` showed the rules, and every hello/snapshot from the phone was
+  dropped. `remoteip=localsubnet` keeps the rule to devices on this LAN.
+- The name moved with the scope on purpose. The old presence check looked only
+  for the name and the port, so a machine carrying the private-only rules was
+  never asked to add a rule that could work on its public network. Existing
+  private rules are left in place — harmless, and a failed upgrade must not
+  leave the machine with no rules at all.
+- `connect` names WSAEACCES (`os error 10013`) for what it is: a local firewall
+  or security application refusing the socket, not the peer refusing the
+  connection. The raw number sent the first field session looking at the phone.
+
+### A device is not its own peer
+
+- `engine::drop_self` removes the row carrying this device's own id from a peer
+  book. A self row is a round that merges the workspace with itself; its
+  `ApplyRemote` refreshes `last_seen`, so the self-loop keeps itself fresh and
+  runs once a minute forever. A real desktop book was doing exactly that while
+  the phone — the device the user was waiting for — never appeared.
+- Both shells filter the book through `drop_self` before reading or dialling it,
+  and `sync_note_device` refuses to record this device's own id. A row already
+  on disk disappears the next time the book is written.
+
 ### `user_version` is not a receipt: a file that claims to be current and is not gets repaired or refused (ADR-0004)
 
 - `ensure_current` now ends with a **repair + verify** pass, so it runs on every

@@ -26,10 +26,25 @@ fn connect(host: &str, port: u16, timeout: Duration, io: Duration) -> Result<Tcp
             .ok_or_else(|| format!("{host}:{port} resolved to nothing"))?,
         timeout,
     )
-    .map_err(|e| format!("connect {host}:{port}: {e}"))?;
+    .map_err(|e| connect_error(host, port, &e))?;
     stream.set_read_timeout(Some(io)).ok();
     stream.set_write_timeout(Some(io)).ok();
     Ok(stream)
+}
+
+/// A connect failure, with the one hint that saves the next hour of reading
+/// raw numbers: WSAEACCES (10013) is Windows saying *a firewall refused the
+/// socket*, not the peer refusing the connection. The desktop's sync log
+/// showed「connect 192.168.88.158:5878: … (os error 10013)」for a phone that
+/// answered every probe through the proxy — the cause was a third-party
+/// firewall, and the message gave no way to know that.
+fn connect_error(host: &str, port: u16, error: &std::io::Error) -> String {
+    let hint = if cfg!(windows) && error.raw_os_error() == Some(10013) {
+        " — a local firewall or security app is blocking Quire's LAN access"
+    } else {
+        ""
+    };
+    format!("connect {host}:{port}: {error}{hint}")
 }
 
 /// One GET. The sync server always answers with a Content-Length body, so

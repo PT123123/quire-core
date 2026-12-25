@@ -273,6 +273,26 @@ pub fn prune_peers(peers: Vec<PeerRecord>, now: u64) -> Vec<PeerRecord> {
         .collect()
 }
 
+/// The book minus this device's own row.
+///
+/// A peer book is keyed by the device id, and one machine can end up carrying
+/// its own id: a QR code read from itself, a settings import, or an old build
+/// that paired before the discovery listener compared ids. Such a row is not
+/// a peer — dialling it merges this workspace with itself, logs a successful
+/// round every minute, and keeps the row fresh through `ApplyRemote`, so the
+/// self-loop feeds itself forever. Every shell filters the book through here
+/// before it is read or dialled; a row that is already on disk disappears the
+/// next time the book is written.
+pub fn drop_self(peers: Vec<PeerRecord>, self_id: &str) -> Vec<PeerRecord> {
+    if self_id.is_empty() {
+        return peers;
+    }
+    peers
+        .into_iter()
+        .filter(|peer| peer.id != self_id)
+        .collect()
+}
+
 /// How long the server thread retries its bind before giving up. A previous
 /// session's ghost — its job channel dead, its server exiting on the next
 /// probe — holds the port for at most one probe window; a fresh engine that
@@ -771,10 +791,10 @@ mod tests {
             last_sync: String::new(),
         };
         let book = vec![
-            row("desktop-old", "***REMOVED***", 100),
-            row("tablet", "***REMOVED***", 10_000),
-            row("desktop-new", "***REMOVED***", 200),
-            row("phone-old", "192.168.5.185", 50),
+            row("desktop-old", "192.0.2.10", 100),
+            row("tablet", "192.0.2.11", 10_000),
+            row("desktop-new", "192.0.2.10", 200),
+            row("phone-old", "192.0.2.12", 50),
         ];
         let targets = one_address_one_row(book);
         let ids: Vec<&str> = targets.iter().map(|p| p.id.as_str()).collect();
@@ -836,5 +856,40 @@ mod tests {
         // Two weeks takes even the paired row.
         let long_gone = row(true, now - PEER_PRUNE_SECS - 10);
         assert!(prune_peers(vec![long_gone], now).is_empty());
+    }
+
+    /// This device's own row is not a peer: it is a round that can only merge
+    /// the workspace with itself, and its `ApplyRemote` refreshes `last_seen`
+    /// so the self-loop keeps itself alive. `drop_self` is the one filter both
+    /// shells put in front of the book; an empty self id (a settings read
+    /// before the id exists) must not silently empty the book.
+    #[test]
+    fn the_book_never_contains_this_device() {
+        let book = vec![
+            PeerRecord {
+                id: "android-phone".into(),
+                name: "Phone".into(),
+                kind: "android".into(),
+                ip: "192.0.2.20".into(),
+                port: 5878,
+                paired: true,
+                last_seen: 10,
+                last_sync: String::new(),
+            },
+            PeerRecord {
+                id: "windows-self".into(),
+                name: "This PC".into(),
+                kind: "windows".into(),
+                ip: "192.0.2.21".into(),
+                port: 5878,
+                paired: true,
+                last_seen: 10,
+                last_sync: String::new(),
+            },
+        ];
+        let kept = drop_self(book.clone(), "windows-self");
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].id, "android-phone");
+        assert_eq!(drop_self(book.clone(), "").len(), 2);
     }
 }

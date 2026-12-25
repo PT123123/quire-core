@@ -9,6 +9,37 @@ rather than the product's. `README.md` says where the chain used to live: the
 desktop repository, because it described the product. A decision about the shared
 model — one the shells consume rather than make — belongs here.
 
+## ADR-0007 · Inbound sync is allowed on every profile and stops at the local subnet
+
+Decision: the Windows firewall rules `ensure_rules` adds are
+`profile=any remoteip=localsubnet` under a new name (`Quire-LAN-sync-lan`).
+The old name is not looked up any more, so a machine carrying the previous
+private-only rules is asked to add the working set.
+
+Context: ADR-0006's neighbours promised "a home LAN, private only", and Windows
+does not agree with that description. A fresh Wi-Fi network is usually marked
+*public* until someone opens Settings and changes it, and a `profile=private`
+rule matches nothing there — the listener binds, `wf.msc` lists the rule, and
+no packet gets through. This was found on the desktop that reported "sync is
+slow": the phone's hello and snapshot POST both died at the Windows firewall
+while the phone's own server answered fine. Worse, the presence check only
+looked for the name and port, so once the private rules existed the code
+believed the network was covered and never asked again.
+
+Consequences:
+
+- `profile=any` makes the network's category irrelevant, which is the only
+  thing that survives a user who has never heard of Windows network profiles.
+- `remoteip=localsubnet` is what keeps the café promise: only devices on the
+  same subnet may reach the ports, and a stranger on the Wi-Fi cannot.
+- The name moves with the scope. Keeping `Quire-LAN-sync` would have made the
+  presence check answer "present" for a rule set that cannot work on a public
+  network; a new name costs one extra UAC prompt on upgrade and leaves the old
+  rules harmless behind it.
+- A third-party firewall can still refuse the socket above us. The transport
+  now names WSAEACCES (10013) as a local firewall/security-app refusal, because
+  the raw number sent the first debug session looking at the phone.
+
 ## ADR-0006 · `user_version` records that a step ran, not that its objects exist — so every open repairs and then verifies
 
 Decision: `ensure_current` ends with a repair pass and then `check_schema`, and
